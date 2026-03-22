@@ -1,0 +1,21 @@
+# conf/benchmark/widesearch.yaml
+# WideSearch: Benchmarking Agentic Broad Info-Seeking
+# https://github.com/ByteDance-Seed/WideSearch
+defaults:
+  - default
+  - _self_
+
+name: "widesearch"
+
+data:
+  data_dir: "../../data/WideSearch"
+
+execution:
+  max_tasks: null
+  max_concurrent: 3
+  pass_at_k: 1
+
+# WideSearch requires artifact workspace — agent outputs structured tables
+artifacts:
+  enabled: true
+  max_refinement_rounds: 3

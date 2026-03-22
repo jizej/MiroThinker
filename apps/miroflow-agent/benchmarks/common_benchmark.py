@@ -18,6 +18,7 @@ import hydra
 # Import from the new modular structure
 from evaluators.eval_utils import verify_answer_for_datasets
 from omegaconf import DictConfig, OmegaConf
+from src.artifacts.workspace import ArtifactWorkspace
 from src.core.pipeline import (
     create_pipeline_components,
     execute_task_pipeline,
@@ -76,7 +77,12 @@ def _task_worker(task_dict, cfg_dict, evaluator_kwargs):
     loop.set_exception_handler(exception_handler)
 
     try:
-        result = loop.run_until_complete(evaluator.run_single_task(task))
+        if evaluator.artifacts_enabled:
+            result = loop.run_until_complete(
+                evaluator.run_single_task_with_artifacts(task)
+            )
+        else:
+            result = loop.run_until_complete(evaluator.run_single_task(task))
         # Convert result to dict for serialization
         return asdict(result)
     finally:
@@ -140,6 +146,11 @@ class BenchmarkEvaluator(ABC):
         # Read from agent config as it's part of context management
         self.context_compress_limit = cfg.agent.get("context_compress_limit", 0)
 
+        # Artifact workspace settings
+        artifacts_cfg = cfg.benchmark.get("artifacts", {})
+        self.artifacts_enabled = artifacts_cfg.get("enabled", False)
+        self.max_refinement_rounds = artifacts_cfg.get("max_refinement_rounds", 0)
+
         # Get LLM provider and model from the config object
         self.llm_provider = cfg.llm.provider
         self.llm_model = cfg.llm.model_name
@@ -151,8 +162,11 @@ class BenchmarkEvaluator(ABC):
             self.sub_agent_tool_managers,
             self.output_formatter,
         ) = create_pipeline_components(cfg)
+        artifact_status = f" | artifacts={'ON' if self.artifacts_enabled else 'OFF'}"
+        if self.artifacts_enabled:
+            artifact_status += f" ({self.max_refinement_rounds} refinement rounds)"
         print(
-            f"Pipeline components initialized successfully! Using pass@{self.pass_at_k}"
+            f"Pipeline components initialized successfully! Using pass@{self.pass_at_k}{artifact_status}"
         )
 
     def get_log_dir(self) -> Path:
@@ -550,6 +564,132 @@ class BenchmarkEvaluator(ABC):
         gc.collect()
         return result
 
+    async def run_single_task_with_artifacts(
+        self, task: BenchmarkTask
+    ) -> BenchmarkResult:
+        """
+        Run a task using the artifact workspace for incremental output.
+
+        Instead of producing a \\boxed{} scalar, the agent writes files to a
+        persistent workspace directory. Multiple refinement rounds allow the
+        agent to extend and correct its outputs.
+
+        Args:
+            task: BenchmarkTask object
+
+        Returns:
+            BenchmarkResult with model_boxed_answer set to the workspace path
+        """
+        total_rounds = 1 + self.max_refinement_rounds
+        print(
+            f"Processing task {task.task_id} with artifact workspace "
+            f"({total_rounds} round{'s' if total_rounds > 1 else ''})"
+        )
+
+        logs_dir = self.get_log_dir()
+
+        # Create artifact workspace
+        workspace_dir = logs_dir / "artifacts" / f"task_{task.task_id}"
+        workspace = ArtifactWorkspace(root=workspace_dir, task_id=task.task_id)
+
+        result = BenchmarkResult(
+            task_id=task.task_id,
+            task_question=task.task_question,
+            ground_truth=task.ground_truth,
+            file_path=task.file_path,
+            model_boxed_answer="",
+            status="pending",
+            metadata={**task.metadata, "artifacts_dir": str(workspace_dir)},
+            k_value=1,
+        )
+
+        try:
+            task_description, task_file_path = self.prepare_task_description(task)
+
+            for round_idx in range(total_rounds):
+                is_final_round = round_idx == total_rounds - 1
+                round_label = f"round-{round_idx}"
+                print(
+                    f"  Round {round_idx + 1}/{total_rounds} for task {task.task_id}"
+                    + (" (final)" if is_final_round else "")
+                )
+
+                # Build task description with artifact context
+                current_task_description = task_description
+                current_task_description += workspace.build_context_block()
+
+                if is_final_round and total_rounds > 1:
+                    current_task_description += (
+                        "\n\nThis is the FINAL round. Focus on completing and "
+                        "polishing the artifact files. Ensure all data is accurate "
+                        "and complete.\n"
+                    )
+
+                try:
+                    (
+                        response,
+                        final_boxed_answer,
+                        log_file_path,
+                        failure_experience_summary,
+                    ) = await execute_task_pipeline(
+                        cfg=self.cfg,
+                        task_id=f"{task.task_id}_{round_label}",
+                        task_file_name=task_file_path,
+                        task_description=current_task_description,
+                        main_agent_tool_manager=self.main_agent_tool_manager,
+                        sub_agent_tool_managers=self.sub_agent_tool_managers,
+                        output_formatter=self.output_formatter,
+                        ground_truth=task.ground_truth,
+                        log_dir=str(logs_dir),
+                        is_final_retry=is_final_round,
+                    )
+
+                    round_result = {
+                        "round": round_idx,
+                        "log_file_path": log_file_path,
+                        "status": "success",
+                        "artifact_files": workspace.list_files(),
+                        "artifact_count": workspace.file_count(),
+                    }
+                    result.attempts.append(round_result)
+                    result.log_file_path = log_file_path
+
+                    print(
+                        f"    Round {round_idx + 1} complete: "
+                        f"{workspace.file_count()} artifact file(s)"
+                    )
+
+                except Exception as e:
+                    print(f"    Error in round {round_idx + 1}: {e}")
+                    result.attempts.append(
+                        {
+                            "round": round_idx,
+                            "status": "failed",
+                            "error_message": str(e),
+                        }
+                    )
+                    # Don't break — try next round even if one fails
+
+            # After all rounds, the artifacts are the answer
+            result.status = "success"
+            result.model_boxed_answer = str(workspace_dir)
+
+            if workspace.is_empty():
+                result.model_boxed_answer = FORMAT_ERROR_MESSAGE
+                print("    Warning: workspace is empty after all rounds")
+            else:
+                print(f"    Final artifact workspace: {workspace.file_count()} file(s)")
+                for f in workspace.list_files():
+                    print(f"      - {f}")
+
+        except Exception as e:
+            result.error_message = str(e)
+            result.status = "failed"
+            print(f"Error processing task {task.task_id}: {e}")
+
+        gc.collect()
+        return result
+
     def _run_single_task_sync(self, task: BenchmarkTask) -> BenchmarkResult:
         """Sync wrapper for run_single_task to be used in threads"""
         loop = asyncio.new_event_loop()
@@ -563,7 +703,10 @@ class BenchmarkEvaluator(ABC):
         loop.set_exception_handler(exception_handler)
 
         try:
-            # Direct await is simpler and cleaner than gather for single task
+            if self.artifacts_enabled:
+                return loop.run_until_complete(
+                    self.run_single_task_with_artifacts(task)
+                )
             return loop.run_until_complete(self.run_single_task(task))
         finally:
             loop.close()

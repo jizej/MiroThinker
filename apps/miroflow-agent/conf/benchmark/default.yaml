@@ -12,5 +12,12 @@ data:
 
 execution:
   max_tasks: null  # null means no limit
-  max_concurrent: 5 
+  max_concurrent: 5
   pass_at_k: 1
+
+# Artifact workspace settings
+# When enabled, the agent produces file-based outputs (tables, reports, etc.)
+# instead of a single \boxed{} scalar answer. Files persist across refinement rounds.
+artifacts:
+  enabled: false
+  max_refinement_rounds: 0  # 0 = single round (no refinement), >0 = number of additional rounds

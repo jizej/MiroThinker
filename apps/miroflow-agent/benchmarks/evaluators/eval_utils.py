@@ -995,6 +995,20 @@ async def _verify_answer_for_datasets_core(
         # Return details for DeepSearchQA-specific metrics calculation
         return result, judge_type, details
 
+    # For widesearch, use artifact-based evaluation
+    elif benchmark_name == "widesearch":
+        from evaluators.eval_widesearch import evaluate_widesearch_artifact
+
+        artifacts_dir = metadata.get("artifacts_dir", "") if metadata else ""
+        instance_id = metadata.get("instance_id", "") if metadata else ""
+        data_dir = metadata.get("data_dir", "") if metadata else ""
+        result, judge_type, details = evaluate_widesearch_artifact(
+            artifacts_dir=artifacts_dir,
+            instance_id=instance_id,
+            data_dir=data_dir,
+        )
+        return result, judge_type, details
+
     # For other benchmarks, use gaia_validation_text_103_judge
     else:
         result = await verify_answer_gaia_validation_text_103(

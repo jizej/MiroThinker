@@ -273,6 +273,22 @@ def generate_agent_summarize_prompt(task_description, agent_type=""):
             "You can only answer the original question based on the information already retrieved and your own internal knowledge.\n"
             "If you attempt to call any tool, it will be considered a mistake."
         )
+    elif agent_type == "main-artifact":
+        # Artifact mode: agent writes files to workspace instead of \boxed{}
+        summarize_prompt = (
+            "Summarize the work done so far and finalize the artifact files.\n\n"
+            "The original task is repeated here for reference:\n\n"
+            f'"{task_description}"\n\n'
+            "Write or update the result files in the artifact workspace "
+            "(/home/user/artifacts/) using the sandbox tools.\n\n"
+            "After updating files, briefly describe:\n"
+            "1. What was accomplished\n"
+            "2. What data was added or changed\n"
+            "3. What gaps remain (if any)\n\n"
+            "Do NOT use \\boxed{{}} format. The artifact files ARE the answer.\n"
+            "You may use the sandbox tools to write files. "
+            "Do NOT call search or scraping tools."
+        )
     elif agent_type == "agent-browsing":
         summarize_prompt = (
             "This is a direct instruction to you (the assistant), not the result of a tool call.\n\n"
